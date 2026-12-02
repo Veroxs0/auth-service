@@ -12,6 +12,7 @@ A production-oriented FastAPI authentication service with SQLAlchemy, JWT access
 - Bounded failed-login telemetry with progressive Redis-backed per-account/per-IP throttling; one source IP cannot globally lock an account.
 - Redis-backed rate limiting for production; in-memory limiting is supported only for local development.
 - Security headers, trusted-host validation, audit logs, authenticated operational endpoints, and Prometheus metrics.
+- Instrumented HTTP/authentication/MFA/refresh-token outcomes, database-derived active-session gauges, Redis connection state, Grafana dashboards, and Prometheus alert rules.
 
 ## API endpoints
 
@@ -19,11 +20,13 @@ A production-oriented FastAPI authentication service with SQLAlchemy, JWT access
 | --- | --- | --- |
 | GET | `/health` | Basic service health check |
 | GET | `/db-health` | Database health; requires `X-Metrics-Token` |
-| GET | `/metrics` | Prometheus metrics; requires `X-Metrics-Token` |
+| GET | `/metrics` | Prometheus metrics; requires `X-Metrics-Token` or Bearer metrics token |
 | POST | `/auth/register` | Register a user |
 | POST | `/auth/login` | Login and issue an access/refresh token pair |
 | POST | `/auth/refresh` | Rotate a refresh token |
 | POST | `/auth/logout` | Revoke the authenticated access token and matching refresh token (Bearer access token required) |
+| POST | `/auth/logout-all` | Revoke all sessions for the authenticated user |
+| POST | `/auth/change-password` | Change password and invalidate sessions atomically |
 | GET | `/users/me` | Return the authenticated user |
 | GET | `/users/admin` | Example role-protected endpoint |
 | POST | `/mfa/setup` | Start MFA setup |
@@ -96,18 +99,25 @@ docker compose logs -f auth-service
 
 Only the application port is published by the supplied Compose file. PostgreSQL, Redis, Prometheus, and Grafana remain on the internal Compose network unless you explicitly add an authenticated reverse proxy or a controlled port mapping.
 
-## Testing and checks
+## Testing and security checks
 
 ```bash
 pytest -q
 pytest -q --cov=app --cov-report=term-missing
 python -m compileall app migrations tests
+python -m pip install bandit pip-audit
 bandit -r app -lll
-safety check
+pip-audit -r requirements.txt
 ```
 
-The CI workflow runs the test matrix on Python 3.11, 3.12, and 3.13, starts PostgreSQL and Redis service containers, blocks on Bandit and Safety failures, and builds the Docker image only after tests and security scans pass.
+The CI workflow runs Python 3.11, 3.12, and 3.13 against PostgreSQL and Redis service containers. It blocks on Bandit and pip-audit failures, validates Prometheus configuration/rules and Grafana dashboard JSON, and builds the Docker image only after tests and security scans pass.
+
+## Monitoring and alerting
+
+Prometheus scrapes the authenticated `/metrics` endpoint every 15 seconds. Grafana provisions the `Auth Service — Security & Operations` dashboard automatically. The dashboard covers HTTP request rate and latency, authentication outcomes, MFA operations, refresh-token reuse, enabled users, users with active refresh sessions, active refresh sessions, Redis connection state, per-IP lockouts, and database-metrics freshness.
+
+See [`docs/monitoring.md`](docs/monitoring.md) for metric definitions, alert rules, thresholds, failure semantics, operational verification, and alert-notification limitations.
 
 ## Operational notes
 
-Use TLS termination at a trusted reverse proxy, set `TRUST_PROXY_HEADERS=true` only when that proxy is correctly normalizing forwarding headers, and keep access logs free of passwords, tokens, MFA secrets, and backup codes. Protect `X-Metrics-Token` as a secret and rotate it if exposed.
+Use TLS termination at a trusted reverse proxy, set `TRUST_PROXY_HEADERS=true` only when that proxy is correctly normalizing forwarding headers, and keep access logs free of passwords, tokens, MFA secrets, and backup codes. Protect `X-Metrics-Token` as a secret and rotate it if exposed. Prometheus alert rules are evaluated locally; external notifications require a separately configured Alertmanager receiver.

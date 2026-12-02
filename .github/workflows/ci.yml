@@ -85,5 +85,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Validate Prometheus configuration and alert rules
+        run: |
+          printf 'ci-only-metrics-token\n' > "$RUNNER_TEMP/metrics_token"
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$PWD/prometheus-alerts.yml:/etc/prometheus/alerts/auth-service-alerts.yml:ro" \
+            -v "$RUNNER_TEMP/metrics_token:/etc/prometheus/credentials/metrics_token:ro" \
+            prom/prometheus:v2.53.3 \
+            check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/prometheus-alerts.yml:/etc/prometheus/alerts/auth-service-alerts.yml:ro" \
+            prom/prometheus:v2.53.3 \
+            check rules /etc/prometheus/alerts/auth-service-alerts.yml
+      - name: Validate Grafana dashboard JSON
+        run: python -m json.tool grafana/dashboards/auth-service.json > /dev/null
       - name: Build Docker image
         run: docker build --pull -t auth-service:${{ github.sha }} .

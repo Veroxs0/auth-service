@@ -1,0 +1,86 @@
+groups:
+  - name: auth-service-security
+    interval: 30s
+    rules:
+      - alert: AuthenticationFailureRateHigh
+        expr: |
+          (sum(rate(auth_authentication_attempts_total{result=~"failure|blocked"}[5m]))
+          / clamp_min(sum(rate(auth_authentication_attempts_total[5m])), 0.001)) > 0.30
+          and sum(rate(auth_authentication_attempts_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: High authentication failure ratio
+          description: More than 30% of observed authentication attempts have failed for at least five minutes.
+
+      - alert: MFAFailuresDetected
+        expr: sum(increase(auth_mfa_operations_total{result="failure"}[5m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Repeated MFA failures
+          description: Five or more MFA operations failed during the last five minutes.
+
+      - alert: RefreshTokenReuseDetected
+        expr: increase(auth_refresh_token_operations_total{result="reuse_detected"}[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Refresh-token reuse detected
+          description: A revoked refresh token was presented again. Investigate possible token theft or replay.
+
+      - alert: AuthServiceHttp5xxRateHigh
+        expr: sum(rate(auth_http_requests_total{status_code=~"5.."}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Elevated Auth Service HTTP 5xx rate
+          description: The service is returning more than 0.1 HTTP 5xx responses per second for five minutes.
+
+      - alert: AuthServiceP95LatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(auth_http_request_duration_seconds_bucket[5m]))) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Auth Service p95 latency is high
+          description: The 95th percentile HTTP request duration has exceeded one second for five minutes.
+
+      - alert: RedisUnavailable
+        expr: auth_redis_connection_status == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Redis connection unavailable
+          description: The latest Redis connection or operation failed. Shared rate limiting and per-IP abuse controls may be degraded.
+
+      - alert: DatabaseMetricsCollectionFailing
+        expr: increase(auth_database_metrics_collection_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Database-derived metrics collection is failing
+          description: The /metrics scrape could not refresh account and session gauges from PostgreSQL.
+
+      - alert: DatabaseMetricsStale
+        expr: auth_database_metrics_last_success_timestamp_seconds > 0 and (time() - auth_database_metrics_last_success_timestamp_seconds) > 120
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Database-derived metrics are stale
+          description: Account and active-session gauges have not been refreshed successfully for more than two minutes.
+
+      - alert: IPLoginLockoutSpike
+        expr: sum(increase(auth_ip_lockout_events_total{result="applied"}[5m])) >= 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Elevated per-IP login lockouts
+          description: Ten or more per-IP lockouts were applied in five minutes. Review for credential stuffing or distributed login abuse.
