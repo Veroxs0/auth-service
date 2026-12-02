@@ -1,0 +1,71 @@
+{
+  "id": null,
+  "uid": "auth-service-dashboard",
+  "title": "Auth Service Dashboard",
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP Requests Total",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(auth_http_requests_total)",
+          "legendFormat": "Total Requests"
+        }
+      ],
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 4}
+    },
+    {
+      "id": 2,
+      "title": "Auth Errors Total",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(auth_errors_total)",
+          "legendFormat": "Total Errors"
+        }
+      ],
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 4}
+    },
+    {
+      "id": 3,
+      "title": "MFA Operations",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(auth_mfa_operations_total)",
+          "legendFormat": "MFA Operations"
+        }
+      ],
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 4}
+    },
+    {
+      "id": 4,
+      "title": "Request Duration",
+      "type": "graph",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(auth_http_request_duration_seconds_bucket[5m]))",
+          "legendFormat": "95th percentile"
+        }
+      ],
+      "gridPos": {"x": 0, "y": 8, "w": 24, "h": 6}
+    },
+    {
+      "id": 5,
+      "title": "Requests by Endpoint",
+      "type": "graph",
+      "targets": [
+        {
+          "expr": "sum by (endpoint) (rate(auth_http_requests_total[5m]))",
+          "legendFormat": "{{endpoint}}"
+        }
+      ],
+      "gridPos": {"x": 0, "y": 14, "w": 24, "h": 6}
+    }
+  ],
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "30s"
+}

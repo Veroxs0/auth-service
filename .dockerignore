@@ -1,0 +1,72 @@
+# Git
+.git/
+.gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+coverage.xml
+
+# Virtual environments
+.venv/
+venv/
+venv-fixed/
+ENV/
+env/
+.ENV/
+env/bin/
+.venv/bin/
+
+# Environment files (keep .env.example but exclude real .env)
+.env
+.env.local
+.env.production
+.env.development
+
+# Local databases and data files
+*.db
+*.sqlite
+*.sqlite3
+auth.db
+data/
+
+# Logs
+logs/
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Test artifacts
+tests/__pycache__/
+.pytest_cache/
+
+# Alembic cache
+migrations/versions/__pycache__/
+
+# Real secrets are mounted at runtime, never baked into the image
+secrets/metrics_token
+secrets/*.pem
+secrets/*.key
+secrets/*.crt
+
+# Node (if any)
+node_modules/
+
+# Docker
+.dockerignore
+
+# macOS
+._*
