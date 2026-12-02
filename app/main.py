@@ -14,11 +14,15 @@ from app.api.v1 import health as health_router
 from app.api.v1 import mfa as mfa_router
 from app.api.v1 import users as users_router
 from app.config import settings
-from app.database import check_database_health, init_database
+from app.database import check_database_health, get_db, init_database
 from app.logging_config import setup_logging
 from app.middleware.metrics_middleware import MetricsMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
-from app.monitoring.metrics import get_metrics, get_metrics_content_type
+from app.monitoring.metrics import (
+    get_metrics,
+    get_metrics_content_type,
+    refresh_database_metrics,
+)
 
 setup_logging()
 
@@ -80,7 +84,12 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/metrics", include_in_schema=False, dependencies=[Depends(require_metrics_token)])
-    def metrics():
+    def metrics(db=Depends(get_db)):
+        # Refresh aggregate account/session gauges at scrape time using the
+        # request-scoped session. Collection is fail-soft: if PostgreSQL is
+        # unavailable, /metrics still returns process metrics and exposes an
+        # observable collection-error counter.
+        refresh_database_metrics(db_session=db)
         return PlainTextResponse(content=get_metrics(), media_type=get_metrics_content_type())
 
     @app.get("/db-health", include_in_schema=False, dependencies=[Depends(require_metrics_token)])

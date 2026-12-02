@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: Auth Service Dashboards
+    orgId: 1
+    folder: Auth Service
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards

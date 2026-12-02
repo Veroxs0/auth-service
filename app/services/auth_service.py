@@ -14,6 +14,13 @@ from app.config import settings
 from app.logging_config import get_security_logger
 from app.mfa.service import consume_backup_code, consume_totp, get_mfa_secret, is_mfa_enabled
 from app.models import RefreshToken, RevokedAccessToken, User
+from app.monitoring.metrics import (
+    record_authentication_attempt,
+    record_ip_lockout,
+    record_mfa_operation,
+    record_refresh_token_operation,
+    set_redis_connection_status,
+)
 from app.schemas import ChangePasswordRequest, LoginMfaRequest, RefreshRequest, RegisterRequest, TokenResponse
 from app.security import (
     REFRESH_TOKEN_EXPIRE_DAYS,
@@ -100,6 +107,7 @@ def _get_redis_client():
             )
             client.ping()
         except Exception:
+            set_redis_connection_status(False)
             _redis_retry_after = monotonic() + REDIS_CLIENT_RETRY_SECONDS
             security_logger.warning(
                 "ip_lockout_redis_unavailable_retry_scheduled",
@@ -109,7 +117,17 @@ def _get_redis_client():
 
         _redis_client = client
         _redis_retry_after = 0.0
+        set_redis_connection_status(True)
         return _redis_client
+
+
+def _mark_redis_unavailable() -> None:
+    """Invalidate a cached client after an operation failure and schedule retry."""
+    global _redis_client, _redis_retry_after
+    with _redis_client_lock:
+        _redis_client = None
+        _redis_retry_after = monotonic() + REDIS_CLIENT_RETRY_SECONDS
+    set_redis_connection_status(False)
 
 
 def _ip_failure_key(user_id: int, ip: str) -> str:
@@ -130,6 +148,7 @@ def _is_ip_locked(user_id: int, ip: str | None) -> bool:
     try:
         return client.get(_ip_lockout_key(user_id, ip)) is not None
     except Exception:
+        _mark_redis_unavailable()
         security_logger.exception("ip_lockout_lookup_failed", extra={"user_id": user_id})
         return False
 
@@ -148,6 +167,7 @@ def _record_ip_failure(user_id: int, ip: str | None) -> int:
             client.expire(key, IP_FAILURE_WINDOW_SECONDS)
         return count
     except Exception:
+        _mark_redis_unavailable()
         security_logger.exception("ip_failure_record_failed", extra={"user_id": user_id})
         return 0
 
@@ -167,6 +187,7 @@ def _apply_ip_lockout(user_id: int, ip: str | None) -> None:
         step_index = min(lockout_count - 1, len(PROGRESSIVE_LOCKOUT_STEPS) - 1)
         lockout_minutes = min(PROGRESSIVE_LOCKOUT_STEPS[step_index], MAX_LOCKOUT_MINUTES)
         client.set(_ip_lockout_key(user_id, ip), "1", ex=lockout_minutes * 60)
+        record_ip_lockout("applied")
         security_logger.warning(
             "account_ip_locked_progressive",
             extra={
@@ -177,6 +198,8 @@ def _apply_ip_lockout(user_id: int, ip: str | None) -> None:
             },
         )
     except Exception:
+        _mark_redis_unavailable()
+        record_ip_lockout("failed")
         security_logger.exception("ip_lockout_apply_failed", extra={"user_id": user_id})
 
 
@@ -190,6 +213,7 @@ def _clear_ip_failures(user_id: int, ip: str | None) -> None:
     try:
         client.delete(_ip_failure_key(user_id, ip), _ip_lockout_key(user_id, ip))
     except Exception:
+        _mark_redis_unavailable()
         security_logger.exception("ip_failure_clear_failed", extra={"user_id": user_id})
 
 
@@ -245,25 +269,32 @@ def authenticate_user(db: Session, email: str, password: str, request: Request |
     if user is not None and (_is_ip_locked(user.id, client_ip) or is_user_locked(user)):
         # A blocked client is rejected without extending its own lockout or
         # affecting legitimate clients using different source IP addresses.
+        record_authentication_attempt("password", "blocked")
         raise _generic_unauthorized()
     if user is None or not password_ok:
         if user is not None:
             _record_failed_attempt(db, user, request)
             record_audit(db, action="login_failed", user_id=user.id, actor_email=normalized, request=request)
+        record_authentication_attempt("password", "failure")
         raise _generic_unauthorized()
 
     if not user.is_active:
+        record_authentication_attempt("password", "blocked")
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is inactive")
     if is_user_locked(user):
+        record_authentication_attempt("password", "blocked")
         raise _generic_unauthorized()
     if is_mfa_enabled(db, user.id):
+        record_authentication_attempt("password", "mfa_required")
         return TokenResponse(mfa_required=True, mfa_token=create_mfa_challenge(user.id))
 
     _clear_failures(user)
     db.commit()
     _clear_ip_failures(user.id, client_ip)
     record_audit(db, action="login_success", user_id=user.id, actor_email=normalized, request=request)
-    return issue_token_pair(db, user)
+    token_pair = issue_token_pair(db, user)
+    record_authentication_attempt("password", "success")
+    return token_pair
 
 
 def complete_mfa_login(db: Session, data: LoginMfaRequest, request: Request | None = None) -> TokenResponse:
@@ -274,15 +305,23 @@ def complete_mfa_login(db: Session, data: LoginMfaRequest, request: Request | No
             raise jwt.InvalidTokenError("wrong type")
         user_id = int(payload["sub"])
     except (jwt.PyJWTError, TypeError, ValueError, KeyError):
+        record_mfa_operation("login", "failure")
+        record_authentication_attempt("mfa", "failure")
         raise unauthorized
 
     if db.query(RevokedAccessToken).filter(RevokedAccessToken.jti == payload["jti"]).first():
+        record_mfa_operation("login", "failure")
+        record_authentication_attempt("mfa", "failure")
         raise unauthorized
     user = db.query(User).filter(User.id == user_id).first()
     if user is None or not user.is_active or is_user_locked(user) or not is_mfa_enabled(db, user.id):
+        record_mfa_operation("login", "failure")
+        record_authentication_attempt("mfa", "failure")
         raise unauthorized
     client_ip = _get_client_ip(request)
     if _is_ip_locked(user.id, client_ip):
+        record_mfa_operation("login", "failure")
+        record_authentication_attempt("mfa", "blocked")
         raise unauthorized
 
     # Reject MFA challenges issued before any global session invalidation event
@@ -290,11 +329,15 @@ def complete_mfa_login(db: Session, data: LoginMfaRequest, request: Request | No
     # after tokens_valid_after has been advanced.
     challenge_iat = _claim_datetime(payload["iat"])
     if user.tokens_valid_after is not None and challenge_iat <= _as_utc(user.tokens_valid_after):
+        record_mfa_operation("login", "failure")
+        record_authentication_attempt("mfa", "failure")
         raise unauthorized
 
     mfa = get_mfa_secret(db, user.id, for_update=True)
     if mfa is None or not (consume_totp(mfa, data.code) or consume_backup_code(mfa, data.code)):
         _record_failed_attempt(db, user, request)
+        record_mfa_operation("login", "failure")
+        record_authentication_attempt("mfa", "failure")
         raise unauthorized
 
     revoke_access_jti(db, user_id=user.id, jti=payload["jti"], expires_at=payload.get("exp"), reason="mfa_consumed")
@@ -302,7 +345,10 @@ def complete_mfa_login(db: Session, data: LoginMfaRequest, request: Request | No
     db.commit()
     _clear_ip_failures(user.id, client_ip)
     record_audit(db, action="login_mfa_success", user_id=user.id, actor_email=user.email, request=request)
-    return issue_token_pair(db, user)
+    token_pair = issue_token_pair(db, user)
+    record_mfa_operation("login", "success")
+    record_authentication_attempt("mfa", "success")
+    return token_pair
 
 
 def issue_token_pair(db: Session, user: User) -> TokenResponse:
@@ -330,6 +376,7 @@ def refresh_access_token(db: Session, data: RefreshRequest, request: Request | N
     presented_hash = hash_refresh_token(data.refresh_token)
     stored = db.query(RefreshToken).filter(RefreshToken.token_hash == presented_hash).with_for_update().first()
     if stored is None:
+        record_refresh_token_operation("invalid")
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     now = utc_now()
     if stored.revoked_at is not None:
@@ -339,15 +386,18 @@ def refresh_access_token(db: Session, data: RefreshRequest, request: Request | N
         db.query(RefreshToken).filter(RefreshToken.user_id == stored.user_id, RefreshToken.revoked_at.is_(None)).update({RefreshToken.revoked_at: now}, synchronize_session=False)
         db.commit()
         record_audit(db, action="refresh_reuse", user_id=stored.user_id, request=request)
+        record_refresh_token_operation("reuse_detected")
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     if as_utc(stored.expires_at) <= now:
         stored.revoked_at = now
         db.commit()
+        record_refresh_token_operation("expired")
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     user = db.query(User).filter(User.id == stored.user_id).first()
     if user is None or not user.is_active or is_user_locked(user):
         stored.revoked_at = now
         db.commit()
+        record_refresh_token_operation("rejected")
         raise HTTPException(status_code=401, detail="Invalid refresh token")
 
     new_refresh_token = generate_refresh_token()
@@ -356,6 +406,7 @@ def refresh_access_token(db: Session, data: RefreshRequest, request: Request | N
     stored.replaced_by_hash = new_hash
     db.add(RefreshToken(token_hash=new_hash, user_id=user.id, expires_at=now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS), created_at=now))
     db.commit()
+    record_refresh_token_operation("success")
     return TokenResponse(access_token=create_access_token(user.id, user.role), refresh_token=new_refresh_token)
 
 
